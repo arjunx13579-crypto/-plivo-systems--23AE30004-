@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Flaky Network — Design B (Block Reed–Solomon FEC)</title>
+<style>
+  :root { --fg:#1a1d21; --bg:#fff; --dim:#5c6470; --line:#e3e6ea;
+          --code:#f4f6f8; --accent:#7a4dbd; --warn:#a33; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#e6e9ec; --bg:#14171a; --dim:#9aa3ad; --line:#2b3138;
+            --code:#1d2126; --accent:#b18ce0; --warn:#e08080; }
+  }
+  body { margin:0 auto; max-width:860px; padding:2.5rem 1.25rem 4rem;
+         font:16px/1.6 -apple-system,"Segoe UI",Roboto,sans-serif;
+         color:var(--fg); background:var(--bg); }
+  h1 { font-size:1.7rem; margin:.2rem 0 .3rem; }
+  h2 { font-size:1.15rem; margin:2.2rem 0 .6rem; border-bottom:1px solid var(--line); padding-bottom:.3rem; }
+  .sub { color:var(--dim); margin-bottom:1.5rem; }
+  pre { background:var(--code); border:1px solid var(--line); border-radius:8px;
+        padding:.9rem 1rem; overflow-x:auto; font-size:.85rem; line-height:1.45; }
+  code { background:var(--code); padding:.08rem .3rem; border-radius:4px; font-size:.9em; }
+  pre code { background:none; padding:0; }
+  table { border-collapse:collapse; width:100%; font-size:.92rem; }
+  th,td { border:1px solid var(--line); padding:.45rem .6rem; text-align:left; }
+  th { background:var(--code); }
+  .ok { color:var(--accent); font-weight:600; }
+  .bad { color:var(--warn); font-weight:600; }
+  .note { border-left:3px solid var(--accent); padding:.5rem .9rem; background:var(--code);
+          border-radius:0 8px 8px 0; margin:1rem 0; }
+</style>
+</head>
+<body>
+
+<h1>The Flaky Network — Design B</h1>
+<p class="sub">Block <strong>Reed–Solomon (RAID-6 P+Q) forward error correction</strong>
+over GF(256): a fundamentally different recovery mechanism from a sliding
+XOR-parity chain. Same harness, same constraints (miss ≤1%, bytes ≤2.0×, lowest
+delay wins); a different, deliberately contrasting point on the delay/robustness
+curve.</p>
+
+<h2>1. Architecture</h2>
+<pre><code>harness source ──47010──▶ SENDER ──47001──▶ relay ──47002──▶ RECEIVER ──47020──▶ player
+                          group K=4,          drop/jitter/     RAID-6 erasure decode
+                          emit P + Q          reorder/dup      (rebuild ≤2 lost/block)
+        feedback path 47003/47004: unused</code></pre>
+
+<h2>2. The coding scheme</h2>
+<p>Consecutive frames form blocks of <code>K=4</code>. After a block's last frame the
+sender emits two parity packets:</p>
+<pre><code>P = D0 ⊕ D1 ⊕ D2 ⊕ D3                     (coefficient 1 for all)
+Q = D0 ⊕ g·D1 ⊕ g²·D2 ⊕ g³·D3            (g = 2 in GF(256), poly 0x11d)</code></pre>
+<p><code>(P, Q)</code> extend the four data symbols into a <strong>(6, 4) MDS code</strong>:
+any 4 of the 6 symbols reconstruct the block, so <em>any two</em> lost frames are
+recoverable. Two independent parity equations are what make two arbitrary
+erasures solvable — a single XOR parity could only fix one.</p>
+
+<h2>3. Erasure decode (receiver)</h2>
+<pre><code>1 frame missing, have P : Dx = P ⊕ (⊕ surviving data)
+1 frame missing, have Q : Dx = g^(−x) · ( Q ⊕ (⊕ g^i · surviving) )
+2 frames missing (x&lt;y), have P and Q:
+    Pxy = Dx ⊕ Dy                       (P minus surviving data)
+    Qxy = g^x·Dx ⊕ g^y·Dy               (Q minus g^i·surviving)
+    A = g^(y−x) / (g^(y−x) ⊕ 1)
+    B = g^(−x)  / (g^(y−x) ⊕ 1)
+    Dx = A·Pxy ⊕ B·Qxy ,  Dy = Pxy ⊕ Dx     (all GF(256))</code></pre>
+<p>GF(256) multiply/inverse use precomputed log/exp tables. Every data frame is
+forwarded to the player the instant it arrives; recovered frames are forwarded the
+moment a decode succeeds. Seq/block-keyed ring buffers give O(1) dedup and make
+duplicates and stale reordered packets harmless.</p>
+
+<h2>4. Why this costs delay — the key trade</h2>
+<div class="note">A block's parity cannot exist until its <em>last</em> frame is
+produced. So the parity that repairs frame <code>4b</code> is only sent 60ms later
+(after frame <code>4b+3</code>). The <strong>first frame of each block sets the delay
+floor</strong> at <code>(K−1)·20ms + jitter_max</code>. That is why this design grades
+at 150ms on profile B, versus 110ms for the low-latency pairwise-XOR design —
+it buys clean two-erasure-per-block recovery at the price of block-fill latency.
+Shrinking K lowers the latency and raises overhead; the 2.0× budget would allow
+K=3 (1.67×) if a profile demanded a lower floor.</div>
+
+<h2>5. Measured results</h2>
+<table>
+  <tr><th>profile</th><th>delay</th><th>miss %</th><th>overhead</th><th>result</th></tr>
+  <tr><td>A</td><td>200</td><td>0.00</td><td>1.51×</td><td class="ok">VALID (decode proof)</td></tr>
+  <tr><td>A</td><td>100</td><td>0.13</td><td>1.51×</td><td class="ok">VALID</td></tr>
+  <tr><td>A</td><td>90</td><td>0.20</td><td>1.51×</td><td class="ok">VALID (floor)</td></tr>
+  <tr><td>B</td><td>140</td><td>0.40</td><td>1.55×</td><td class="ok">VALID (floor)</td></tr>
+  <tr><td>B</td><td><strong>150</strong></td><td><strong>0.16</strong></td><td>1.55×</td><td class="ok"><strong>VALID — grade here</strong></td></tr>
+</table>
+<p class="sub">Overhead is deterministic: 6 equal packets per 4 frames = 1.5× raw,
+independent of network behaviour.</p>
+
+<h2>6. Systems-level notes</h2>
+<ul>
+  <li><strong>Network byte order:</strong> seq/block ids travel big-endian
+  (<code>htonl</code>/<code>ntohl</code>); GF arithmetic is byte-local so payloads are
+  endian-agnostic.</li>
+  <li><strong>Buffer ownership:</strong> the sender owns one K-frame block buffer;
+  the receiver validates every ring slot by stored seq/block id, never by position,
+  so a duplicate or a very-late reordered packet can never corrupt a live block.</li>
+  <li><strong>Correctness first:</strong> zero misses at 200ms delay isolates the
+  decoder from timing and proves the RAID-6 math; every miss at lower delay is a
+  parity-latency deadline, confirmed by the block-index analysis in RUNLOG.</li>
+  <li><strong>Blocking:</strong> a single blocking <code>recvfrom</code> loop does all
+  work inline in microseconds; no feedback socket means no wrong-moment stall.</li>
+</ul>
+
+<h2>7. Limits & next step</h2>
+<p>Three losses in one block of four are unrecoverable (a (6,4) code corrects two
+erasures); sustained jitter beyond ~90ms overruns the 150ms budget. The natural
+extensions are block interleaving to spread bursts across blocks (at more fill
+latency) or a third parity symbol for 3-erasure blocks (still inside the 2.0×
+budget at K=6).</p>
+
+</body>
+</html>
